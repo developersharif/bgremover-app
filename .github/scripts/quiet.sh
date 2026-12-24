@@ -15,6 +15,7 @@ if [ "$code" -eq 0 ]; then
 fi
 echo "::error::$name failed (exit code $code) after $((SECONDS - start)) s"
 sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$log" \
-  | grep -E '^[[:space:]]*(error(\[E[0-9]+\])?:|Error:|error TS[0-9]+|-->|ERR_[A-Z_]+|E: |.{0,40}\[?ERROR\b|failed to |Failed to )' \
+  | grep -vE '^[[:space:]]*[0-9]*[[:space:]]*(\||│)' \
+  | grep -E '^[[:space:]]*(error(\[E[0-9]+\])?:|Error:|error TS[0-9]+|-->|ERR_[A-Z_]+|E: |[0-9TZ:. -]*\[ERROR\]|failed to |Failed to )' \
   | cut -c1-300 | tail -n 40
 exit "$code"

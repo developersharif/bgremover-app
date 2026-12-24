@@ -4,7 +4,7 @@
 # This is the public home of BG Remover, so its releases are built here. The source is in a private repository.
 #   - Started by hand only: no push, schedule or pull_request trigger.
 #   - Secrets are in the `release` environment, which only this repository's main branch can use. SRC_TOKEN can
-#     only read the source repository; the checkout doesn't keep it, and no build command gets it.
+#     only read the source repository; the checkout doesn't keep it, and it isn't in any build command's environment.
 #   - No caches: pull requests from forks could read them.
 #   - Build output is hidden (.github/scripts/quiet.sh); a successful run's log is deleted (wipe-release-logs.yml).
 #   - Nothing is public until the draft is published by hand. Tags are studio-v<version>-b<run>, always
@@ -132,7 +132,8 @@ jobs:
         if: matrix.os == 'windows'
         run: ../.github/scripts/quiet.sh "build" just bundle-windows
 
-      # Compiled first, then signed in a step of its own, so no dependency's build script sees the certificate.
+      # Compiled first, then signed in a step of its own, so the certificate isn't in the environment of
+      # any dependency's build script. Both steps share a runner: this doesn't stop a malicious dependency.
       - name: Build the app (macOS)
         if: matrix.os == 'macos'
         run: ../.github/scripts/quiet.sh "build" pnpm tauri build --no-bundle --ci
@@ -172,7 +173,7 @@ jobs:
           done
           ls -l ../out
 
-      # Artifacts of a public repository can be downloaded by any signed-in user: the draft job deletes these.
+      # Artifacts of a public repository can be downloaded by any signed-in user: the cleanup job deletes these.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: studio-${{ matrix.os }}
@@ -186,7 +187,6 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write # create the draft release
-      actions: write # delete the run's artifacts
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -215,8 +215,19 @@ jobs:
             --notes "Preview build of BG Remover Studio. Check a download against SHA256SUMS."
           echo "Draft $TAG is ready: check it, then publish it on the Releases page." >> "$GITHUB_STEP_SUMMARY"
 
+  # Also after a failed or cancelled run: a public repository's artifacts can be downloaded by any signed-in user.
+  cleanup:
+    needs: [build, draft]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
       - name: Delete the run's artifacts
-        if: always()
         run: |
-          gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].id' \
+          gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].id' \
             | while read -r id; do gh api -X DELETE "repos/$GH_REPO/actions/artifacts/$id"; done
