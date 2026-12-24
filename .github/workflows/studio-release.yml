@@ -215,9 +215,46 @@ jobs:
             --notes "Preview build of BG Remover Studio. Check a download against SHA256SUMS."
           echo "Draft $TAG is ready: check it, then publish it on the Releases page." >> "$GITHUB_STEP_SUMMARY"
 
+  # The same files in our private bucket. It has no public address: nothing here makes a download link.
+  bucket:
+    needs: [plan, draft]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    permissions: {}
+    env:
+      TAG: studio-v${{ needs.plan.outputs.version }}-b${{ github.run_number }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: out
+          merge-multiple: true
+
+      - name: Copy the files to the bucket
+        working-directory: out
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: |
+          if [ -z "$R2_ACCOUNT_ID" ] || [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ]; then
+            echo "::warning::No R2 secrets: the build is only in the draft release"; exit 0
+          fi
+          export AWS_ENDPOINT_URL="https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com"
+          sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS" && mv "$RUNNER_TEMP/SHA256SUMS" .
+          aws s3 cp . "s3://bgremover-studio/releases/$TAG/" --recursive --only-show-errors
+          for f in *; do
+            size=$(aws s3api head-object --bucket bgremover-studio --key "releases/$TAG/$f" --query ContentLength --output text)
+            [ "$size" = "$(stat -c %s "$f")" ] || { echo "::error::$f is incomplete in the bucket"; exit 1; }
+            echo "$f $size"
+          done
+
   # Also after a failed or cancelled run: a public repository's artifacts can be downloaded by any signed-in user.
   cleanup:
-    needs: [build, draft]
+    needs: [build, draft, bucket]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
