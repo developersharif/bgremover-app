@@ -18,6 +18,10 @@ on:
         description: Branch, tag or commit of the source to build
         default: main
         required: true
+      without_macos:
+        description: Leave macOS out (GitHub cancels its job after 15 minutes when it has no free Mac)
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -60,14 +64,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: linux
-            runner: ubuntu-24.04 # sets the oldest glibc the packages run on
-          - os: windows
-            runner: windows-2025
-          - os: macos
-            runner: macos-15 # Apple silicon
-    runs-on: ${{ matrix.runner }}
+        os: ${{ fromJSON(inputs.without_macos && '["linux", "windows"]' || '["linux", "windows", "macos"]') }}
+    # Ubuntu 24.04 sets the oldest glibc the packages run on; macos-15 is Apple silicon.
+    runs-on: ${{ matrix.os == 'linux' && 'ubuntu-24.04' || matrix.os == 'windows' && 'windows-2025' || 'macos-15' }}
     timeout-minutes: 120
     environment: release
     permissions:
@@ -192,6 +191,8 @@ jobs:
       GH_REPO: ${{ github.repository }}
       VERSION: ${{ needs.plan.outputs.version }}
       TAG: studio-v${{ needs.plan.outputs.version }}-b${{ github.run_number }}
+      KINDS: ${{ inputs.without_macos && 'deb rpm exe' || 'deb rpm exe dmg' }}
+      NOTE: ${{ inputs.without_macos && ' Linux and Windows only.' || '' }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -201,7 +202,7 @@ jobs:
       - name: Check that every platform is there
         working-directory: out
         run: |
-          for kind in deb rpm exe dmg; do
+          for kind in $KINDS; do
             [ "$(find . -name "*.$kind" | wc -l)" -eq 1 ] || { echo "::error::Expected one .$kind file"; exit 1; }
           done
           [ -s THIRD-PARTY-NOTICES.html ]
@@ -212,7 +213,7 @@ jobs:
         run: |
           gh release create "$TAG" out/* --draft --prerelease --latest=false \
             --title "BG Remover Studio $VERSION (build ${{ github.run_number }})" \
-            --notes "Preview build of BG Remover Studio. Check a download against SHA256SUMS."
+            --notes "Preview build of BG Remover Studio. Check a download against SHA256SUMS.$NOTE"
           echo "Draft $TAG is ready: check it, then publish it on the Releases page." >> "$GITHUB_STEP_SUMMARY"
 
   # The same files in our private bucket. It has no public address: nothing here makes a download link.
