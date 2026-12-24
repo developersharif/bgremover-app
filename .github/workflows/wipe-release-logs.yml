@@ -1,0 +1,24 @@
+# Deletes a release run's log once it has succeeded: logs here are public. A failed run keeps its log, which only
+# holds error messages (.github/scripts/quiet.sh); after reading it, delete it with
+#   gh api -X DELETE repos/developersharif/bgremover-app/actions/runs/<RUN_ID>/logs
+name: wipe-release-logs
+
+on:
+  workflow_run:
+    workflows: [studio-release]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  wipe:
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/logs"

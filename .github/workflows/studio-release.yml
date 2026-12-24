@@ -1,0 +1,219 @@
+# Builds BG Remover Studio for Linux, Windows and macOS and puts the installers in a DRAFT pre-release here.
+# Start it by hand:  gh workflow run studio-release.yml -R developersharif/bgremover-app
+#
+# This is the public home of BG Remover, so its releases are built here. The source is in a private repository.
+#   - Started by hand only: no push, schedule or pull_request trigger.
+#   - Secrets are in the `release` environment, which only this repository's main branch can use. SRC_TOKEN can
+#     only read the source repository; the checkout doesn't keep it, and no build command gets it.
+#   - No caches: pull requests from forks could read them.
+#   - Build output is hidden (.github/scripts/quiet.sh); a successful run's log is deleted (wipe-release-logs.yml).
+#   - Nothing is public until the draft is published by hand. Tags are studio-v<version>-b<run>, always
+#     pre-releases, so the 4.x release stays "Latest" and its download links don't change.
+name: studio-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit of the source to build
+        default: main
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: studio-release
+  cancel-in-progress: false
+
+env:
+  SRC_REPO: developersharif/bgremover-studio
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: release
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      version: ${{ steps.source.outputs.version }}
+    steps:
+      - name: Find the source commit and its version
+        id: source
+        env:
+          GH_TOKEN: ${{ secrets.SRC_TOKEN }}
+          REF: ${{ inputs.ref }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::The release environment has no SRC_TOKEN secret"; exit 1
+          fi
+          sha=$(gh api "repos/$SRC_REPO/commits/$REF" --jq .sha)
+          version=$(gh api -H "Accept: application/vnd.github.raw" "repos/$SRC_REPO/contents/Cargo.toml?ref=$sha" \
+            | sed -n 's/^version = "\([^"]*\)".*/\1/p' | head -1)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::No commit found"; exit 1; }
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || { echo "::error::No version found"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            runner: ubuntu-24.04 # sets the oldest glibc the packages run on
+          - os: windows
+            runner: windows-2025
+          - os: macos
+            runner: macos-15 # Apple silicon
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    environment: release
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+        working-directory: src
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.SRC_REPO }}
+          ref: ${{ needs.plan.outputs.sha }}
+          token: ${{ secrets.SRC_TOKEN }}
+          persist-credentials: false
+          path: src
+
+      - name: Linux packages
+        if: matrix.os == 'linux'
+        run: |
+          ../.github/scripts/quiet.sh "apt update" sudo apt-get update
+          grep -v '^#' scripts/linux-packages.txt \
+            | xargs ../.github/scripts/quiet.sh "apt install" sudo apt-get install -y --no-install-recommends
+
+      - name: Rust toolchain
+        run: ../.github/scripts/quiet.sh "rustup" rustup toolchain install
+
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: just@1.59.0
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: src/package.json
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: src/package.json
+          package-manager-cache: false
+
+      - name: Frontend dependencies
+        run: ../.github/scripts/quiet.sh "pnpm install" pnpm install --frozen-lockfile
+
+      - name: Build the packages (Linux)
+        if: matrix.os == 'linux'
+        run: ../.github/scripts/quiet.sh "build" just bundle-linux
+
+      - name: Third-party notices
+        if: matrix.os == 'linux'
+        run: |
+          ../.github/scripts/quiet.sh "cargo-about" cargo install --locked cargo-about@0.9.2 --features cli
+          ../.github/scripts/quiet.sh "notices" just notices
+
+      - name: Build the installer (Windows)
+        if: matrix.os == 'windows'
+        run: ../.github/scripts/quiet.sh "build" just bundle-windows
+
+      # Compiled first, then signed in a step of its own, so no dependency's build script sees the certificate.
+      - name: Build the app (macOS)
+        if: matrix.os == 'macos'
+        run: ../.github/scripts/quiet.sh "build" pnpm tauri build --no-bundle --ci
+
+      - name: Sign, notarize and pack (macOS)
+        if: matrix.os == 'macos'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -z "$APPLE_CERTIFICATE" ]; then
+            echo "::warning::No APPLE_CERTIFICATE secret: the macOS app isn't signed or notarized"
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+            export APPLE_SIGNING_IDENTITY=-
+          else
+            for name in APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+              [ -n "${!name}" ] || { echo "::error::APPLE_CERTIFICATE is set but $name isn't"; exit 1; }
+            done
+          fi
+          ../.github/scripts/quiet.sh "bundle" pnpm tauri bundle --bundles dmg --ci
+          if [ -n "${APPLE_CERTIFICATE:-}" ]; then
+            ../.github/scripts/quiet.sh "notarization" xcrun stapler validate target/release/bundle/macos/*.app
+          fi
+
+      - name: Collect
+        run: |
+          mkdir ../out
+          shopt -s nullglob
+          for f in target/release/bundle/{deb/*.deb,rpm/*.rpm,nsis/*.exe,dmg/*.dmg} target/THIRD-PARTY-NOTICES.html; do
+            name=$(basename "$f")
+            case "$name" in THIRD-PARTY*) ;; *) name=$(tr 'A-Z ' 'a-z-' <<< "$name") ;; esac
+            cp "$f" "../out/$name"
+          done
+          ls -l ../out
+
+      # Artifacts of a public repository can be downloaded by any signed-in user: the draft job deletes these.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: studio-${{ matrix.os }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 1
+
+  draft:
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write # create the draft release
+      actions: write # delete the run's artifacts
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      TAG: studio-v${{ needs.plan.outputs.version }}-b${{ github.run_number }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: out
+          merge-multiple: true
+
+      - name: Check that every platform is there
+        working-directory: out
+        run: |
+          for kind in deb rpm exe dmg; do
+            [ "$(find . -name "*.$kind" | wc -l)" -eq 1 ] || { echo "::error::Expected one .$kind file"; exit 1; }
+          done
+          [ -s THIRD-PARTY-NOTICES.html ]
+          sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS" && mv "$RUNNER_TEMP/SHA256SUMS" .
+          cat SHA256SUMS
+
+      - name: Create the draft pre-release
+        run: |
+          gh release create "$TAG" out/* --draft --prerelease --latest=false \
+            --title "BG Remover Studio $VERSION (build ${{ github.run_number }})" \
+            --notes "Preview build of BG Remover Studio. Check a download against SHA256SUMS."
+          echo "Draft $TAG is ready: check it, then publish it on the Releases page." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Delete the run's artifacts
+        if: always()
+        run: |
+          gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].id' \
+            | while read -r id; do gh api -X DELETE "repos/$GH_REPO/actions/artifacts/$id"; done
