@@ -100,9 +100,9 @@ jobs:
       - name: Rust toolchain
         run: ../.github/scripts/quiet.sh "rustup" rustup toolchain install
 
-      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
-        with:
-          tool: just@1.59.0
+      - name: just
+        if: matrix.os != 'macos'
+        run: ../.github/scripts/quiet.sh "just" cargo install --locked just@1.59.0
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
