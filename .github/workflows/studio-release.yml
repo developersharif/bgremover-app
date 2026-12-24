@@ -165,6 +165,7 @@ jobs:
           mkdir ../out
           shopt -s nullglob
           for f in target/release/bundle/{deb/*.deb,rpm/*.rpm,nsis/*.exe,dmg/*.dmg} target/THIRD-PARTY-NOTICES.html; do
+            [ -f "$f" ] || continue # only Linux makes the notices
             name=$(basename "$f")
             case "$name" in THIRD-PARTY*) ;; *) name=$(tr 'A-Z ' 'a-z-' <<< "$name") ;; esac
             cp "$f" "../out/$name"
