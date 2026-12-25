@@ -25,7 +25,7 @@ concurrency:
 env:
   TAURI_CLI: 2.12.4
   # The public half of the signing key, as in the app's tauri.conf.json (plugins.updater.pubkey).
-  PUBKEY: ''
+  PUBKEY: dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDk2RjkzNTU0OTY5NDcxOTQKUldTVWNaU1dWRFg1bGdnSkpRQnVhNnN4a3JTQ1c3L3pGMXgzSnp3M09hVlg2RmtUK3YzRC85Y2YK
   HOST: https://models.realbrain.cc
 
 jobs:
