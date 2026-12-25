@@ -1,0 +1,110 @@
+# Publishes one build of BG Remover Studio as the update that installed copies fetch and install.
+# Start it by hand, after trying that build:
+#   gh workflow run studio-publish.yml -R developersharif/bgremover-app -f tag=studio-v0.2.0-b12
+#
+#   - Takes the finished installers of that build's (draft) release: nothing is compiled here, so the signing key
+#     never shares a job with a dependency's build script. Only the Tauri CLI, at an exact version, sees it.
+#   - The version must be higher than the published one: installed copies ignore anything else.
+#   - The feed is written last. Until then no installed copy sees the update.
+#   - The draft release stays a draft.
+name: studio-publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The build to publish, e.g. studio-v0.2.0-b12
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: studio-publish
+  cancel-in-progress: false
+
+env:
+  TAURI_CLI: 2.12.4
+  # The public half of the signing key, as in the app's tauri.conf.json (plugins.updater.pubkey).
+  PUBKEY: ''
+  HOST: https://models.realbrain.cc
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: write # read a draft release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get the build and check it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^studio-v([0-9]+\.[0-9]+\.[0-9]+)-b[0-9]+$ ]] || { echo "::error::Not a build's tag"; exit 1; }
+          version=${BASH_REMATCH[1]}
+          [ -n "$PUBKEY" ] || { echo "::error::No PUBKEY in this workflow yet"; exit 1; }
+          mkdir out
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D out
+          (cd out && sha256sum -c SHA256SUMS)
+          [ "$(dpkg-deb -f out/*.deb Version)" = "$version" ] || { echo "::error::The package isn't version $version"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Only a higher version
+        run: |
+          status=$(curl -sS -o latest.json -w '%{http_code}' "$HOST/updates/latest.json")
+          case "$status" in
+            204) echo "The first published update"; exit 0 ;;
+            200) published=$(jq -r .version latest.json) ;;
+            *) echo "::error::$HOST answered $status"; exit 1 ;;
+          esac
+          [ "$published" != "$VERSION" ] && [ "$(printf '%s\n' "$published" "$VERSION" | sort -V | tail -1)" = "$VERSION" ] \
+            || { echo "::error::$published is published: raise the version in Cargo.toml and build again"; exit 1; }
+
+      - name: Signing tool
+        run: |
+          npm install --prefix "$RUNNER_TEMP/tauri" --ignore-scripts --no-audit --no-fund "@tauri-apps/cli@$TAURI_CLI"
+          sudo apt-get install -y -qq minisign > /dev/null
+
+      - name: Sign
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] || { echo "::error::The release environment has no TAURI_SIGNING_PRIVATE_KEY"; exit 1; }
+          for f in out/*.deb out/*.rpm out/*.exe; do
+            "$RUNNER_TEMP/tauri/node_modules/.bin/tauri" signer sign --app-version "$VERSION" "$PWD/$f" > /dev/null
+          done
+
+      - name: Check the signatures with the app's key
+        run: |
+          base64 -d <<< "$PUBKEY" > key.pub
+          for f in out/*.deb out/*.rpm out/*.exe; do
+            base64 -d "$f.sig" > one.minisig
+            minisign -V -q -p key.pub -x one.minisig -m "$f"
+            grep -qP "\tversion:$VERSION$" one.minisig
+          done
+          .github/scripts/update-feed.sh "$VERSION" out "$HOST/updates/$VERSION" > latest.json
+
+      - name: Upload, the feed last
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: |
+          export AWS_ENDPOINT_URL="https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com"
+          for f in out/*.deb out/*.rpm out/*.exe; do
+            name=$(basename "$f")
+            aws s3 cp "$f" "s3://bgremover-studio/updates/$VERSION/$name" --only-show-errors
+            curl -sSf "$HOST/updates/$VERSION/$name" | cmp - "$f"
+          done
+          aws s3 cp latest.json s3://bgremover-studio/updates/latest.json --content-type application/json --only-show-errors
+          curl -sSf "$HOST/updates/latest.json" | cmp - latest.json
+          echo "Version $VERSION is published: installed copies fetch it within 6 hours." >> "$GITHUB_STEP_SUMMARY"
