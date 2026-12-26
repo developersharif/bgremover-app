@@ -52,6 +52,8 @@ jobs:
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D out
           (cd out && sha256sum -c SHA256SUMS)
           [ "$(dpkg-deb -f out/*.deb Version)" = "$version" ] || { echo "::error::The package isn't version $version"; exit 1; }
+          # Only a signed and notarized macOS build has this file.
+          [ "$(find out -name '*.app.tar.gz' | wc -l)" -eq 1 ] || { echo "::error::No signed macOS app in this build"; exit 1; }
           echo "VERSION=$version" >> "$GITHUB_ENV"
 
       - name: Only a higher version
@@ -76,14 +78,14 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] || { echo "::error::The release environment has no TAURI_SIGNING_PRIVATE_KEY"; exit 1; }
-          for f in out/*.deb out/*.rpm out/*.exe; do
+          for f in out/*.deb out/*.rpm out/*.exe out/*.app.tar.gz; do
             "$RUNNER_TEMP/tauri/node_modules/.bin/tauri" signer sign --app-version "$VERSION" "$PWD/$f" > /dev/null
           done
 
       - name: Check the signatures with the app's key
         run: |
           base64 -d <<< "$PUBKEY" > key.pub
-          for f in out/*.deb out/*.rpm out/*.exe; do
+          for f in out/*.deb out/*.rpm out/*.exe out/*.app.tar.gz; do
             base64 -d "$f.sig" > one.minisig
             minisign -V -q -p key.pub -x one.minisig -m "$f"
             grep -qP "\tversion:$VERSION$" one.minisig
@@ -100,7 +102,7 @@ jobs:
           AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
         run: |
           export AWS_ENDPOINT_URL="https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com"
-          for f in out/*.deb out/*.rpm out/*.exe; do
+          for f in out/*.deb out/*.rpm out/*.exe out/*.app.tar.gz; do
             name=$(basename "$f")
             aws s3 cp "$f" "s3://bgremover-studio/updates/$VERSION/$name" --only-show-errors
             curl -sSf "$HOST/updates/$VERSION/$name" | cmp - "$f"

@@ -5,6 +5,7 @@
 #   - Started by hand only: no push, schedule or pull_request trigger.
 #   - Secrets are in the `release` environment, which only this repository's main branch can use. SRC_TOKEN can
 #     only read the source repository; the checkout doesn't keep it, and it isn't in any build command's environment.
+#   - The Apple secrets are only in `sign`, which gets the built .app and compiles nothing.
 #   - No caches: pull requests from forks could read them.
 #   - Build output is hidden (.github/scripts/quiet.sh); a successful run's log is deleted (wipe-release-logs.yml).
 #   - Nothing is public until the draft is published by hand. Tags are studio-v<version>-b<run>, always
@@ -131,40 +132,29 @@ jobs:
         if: matrix.os == 'windows'
         run: ../.github/scripts/quiet.sh "build" just bundle-windows
 
-      # Compiled first, then signed in a step of its own, so the certificate isn't in the environment of
-      # any dependency's build script. Both steps share a runner: this doesn't stop a malicious dependency.
+      # Only the finished .app leaves this job: `sign` signs it on a runner of its own. A tar keeps permissions
+      # and symlinks, which artifacts drop.
       - name: Build the app (macOS)
         if: matrix.os == 'macos'
-        run: ../.github/scripts/quiet.sh "build" pnpm tauri build --no-bundle --ci
-
-      - name: Sign, notarize and pack (macOS)
-        if: matrix.os == 'macos'
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          if [ -z "$APPLE_CERTIFICATE" ]; then
-            echo "::warning::No APPLE_CERTIFICATE secret: the macOS app isn't signed or notarized"
-            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
-            export APPLE_SIGNING_IDENTITY=-
-          else
-            for name in APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
-              [ -n "${!name}" ] || { echo "::error::APPLE_CERTIFICATE is set but $name isn't"; exit 1; }
-            done
-          fi
-          ../.github/scripts/quiet.sh "bundle" pnpm tauri bundle --bundles dmg --ci
-          if [ -n "${APPLE_CERTIFICATE:-}" ]; then
-            ../.github/scripts/quiet.sh "notarization" xcrun stapler validate target/release/bundle/macos/*.app
-          fi
+          ../.github/scripts/quiet.sh "build" pnpm tauri build --bundles app --ci
+          mkdir ../app
+          COPYFILE_DISABLE=1 tar --no-xattrs -C target/release/bundle/macos -cf ../app/app.tar "BG Remover Studio.app"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.os == 'macos'
+        with:
+          name: unsigned-macos-app
+          path: app/app.tar
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Collect
+        if: matrix.os != 'macos'
         run: |
           mkdir ../out
           shopt -s nullglob
-          for f in target/release/bundle/{deb/*.deb,rpm/*.rpm,nsis/*.exe,dmg/*.dmg} target/THIRD-PARTY-NOTICES.html; do
+          for f in target/release/bundle/{deb/*.deb,rpm/*.rpm,nsis/*.exe} target/THIRD-PARTY-NOTICES.html; do
             [ -f "$f" ] || continue # only Linux makes the notices
             name=$(basename "$f")
             case "$name" in THIRD-PARTY*) ;; *) name=$(tr 'A-Z ' 'a-z-' <<< "$name") ;; esac
@@ -174,14 +164,81 @@ jobs:
 
       # Artifacts of a public repository can be downloaded by any signed-in user: the cleanup job deletes these.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.os != 'macos'
         with:
           name: studio-${{ matrix.os }}
           path: out/*
           if-no-files-found: error
           retention-days: 1
 
-  draft:
+  # The only job with the Apple secrets. It never has the source or its token, compiles nothing and installs
+  # nothing: only the tools of macOS and of one Xcode version, and this repository's sign-macos.sh.
+  sign:
     needs: [plan, build]
+    if: ${{ !inputs.without_macos }}
+    runs-on: macos-15
+    timeout-minutes: 120
+    environment: release
+    permissions:
+      contents: read
+    outputs:
+      signed: ${{ steps.secrets.outputs.signed }}
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+
+      - name: Check the Apple secrets
+        id: secrets
+        env: &apple
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: .github/scripts/sign-macos.sh check-secrets
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-macos-app
+          path: in
+
+      - name: Unpack the app and check what it is
+        run: |
+          mkdir app
+          tar -C app -xf in/app.tar
+          [ "$(ls -A app)" = "BG Remover Studio.app" ] || { echo "::error::Not only the app is in the archive"; exit 1; }
+          plist="app/BG Remover Studio.app/Contents/Info.plist"
+          [ "$(plutil -extract CFBundleIdentifier raw "$plist")" = cc.realbrain.bgremover.studio ]
+          [ "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "$VERSION" ]
+
+      - name: Temporary keychain
+        if: steps.secrets.outputs.signed == 'true'
+        env: *apple
+        run: .github/scripts/sign-macos.sh create-keychain
+
+      - name: Sign, notarize, staple and pack
+        run: .github/scripts/sign-macos.sh pack "app/BG Remover Studio.app" out "bg-remover-studio_${VERSION}_aarch64"
+
+      - name: Delete the keychain
+        if: always()
+        run: .github/scripts/sign-macos.sh delete-keychain
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: studio-macos
+          path: out/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # `sign` is skipped without macOS, so this and `bucket` say themselves that nothing may have failed.
+  draft:
+    needs: [plan, build, sign]
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -191,11 +248,12 @@ jobs:
       GH_REPO: ${{ github.repository }}
       VERSION: ${{ needs.plan.outputs.version }}
       TAG: studio-v${{ needs.plan.outputs.version }}-b${{ github.run_number }}
-      KINDS: ${{ inputs.without_macos && 'deb rpm exe' || 'deb rpm exe dmg' }}
+      KINDS: ${{ inputs.without_macos && 'deb rpm exe' || needs.sign.outputs.signed == 'true' && 'deb rpm exe dmg app.tar.gz' || 'deb rpm exe dmg' }}
       NOTE: ${{ inputs.without_macos && ' Linux and Windows only.' || '' }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: studio-*
           path: out
           merge-multiple: true
 
@@ -219,6 +277,7 @@ jobs:
   # The same files in our private bucket. It has no public address: nothing here makes a download link.
   bucket:
     needs: [plan, draft]
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: release
@@ -228,6 +287,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: studio-*
           path: out
           merge-multiple: true
 
@@ -255,7 +315,7 @@ jobs:
 
   # Also after a failed or cancelled run: a public repository's artifacts can be downloaded by any signed-in user.
   cleanup:
-    needs: [build, draft, bucket]
+    needs: [build, sign, draft, bucket]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -267,5 +327,6 @@ jobs:
     steps:
       - name: Delete the run's artifacts
         run: |
+          set -o pipefail # a failed listing fails the job
           gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].id' \
             | while read -r id; do gh api -X DELETE "repos/$GH_REPO/actions/artifacts/$id"; done

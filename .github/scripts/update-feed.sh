@@ -16,5 +16,6 @@ add() { # <updater target> <files…>
 add linux-x86_64-deb "$dir"/*.deb
 add linux-x86_64-rpm "$dir"/*.rpm
 add windows-x86_64-nsis "$dir"/*.exe
+add darwin-aarch64 "$dir"/*.app.tar.gz
 [ "$platforms" != '{}' ] || { echo "no installers in $dir" >&2; exit 1; }
 jq -n --arg v "$version" --argjson p "$platforms" '{version: $v, pub_date: (now | todate), platforms: $p}'
