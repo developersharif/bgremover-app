@@ -235,10 +235,11 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # `sign` is skipped without macOS, so this and `bucket` say themselves that nothing may have failed.
+  # `sign` is skipped without macOS, so this and `bucket` say themselves what must have succeeded. A job that got no
+  # machine from GitHub counts as cancelled, not as failed.
   draft:
     needs: [plan, build, sign]
-    if: ${{ !failure() && !cancelled() }}
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.sign.result == 'success' || inputs.without_macos && needs.sign.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -277,7 +278,7 @@ jobs:
   # The same files in our private bucket. It has no public address: nothing here makes a download link.
   bucket:
     needs: [plan, draft]
-    if: ${{ !failure() && !cancelled() }}
+    if: ${{ !cancelled() && needs.draft.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: release
