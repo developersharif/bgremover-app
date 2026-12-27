@@ -43,6 +43,21 @@ jobs:
       sha: ${{ steps.source.outputs.sha }}
       version: ${{ steps.source.outputs.version }}
     steps:
+      # Before the long build: `sign` would refuse this too. Only whether each secret has a value gets here, not the value.
+      - name: All Apple secrets or none
+        if: ${{ !inputs.without_macos }}
+        env:
+          HAS: >-
+            CERTIFICATE=${{ secrets.APPLE_CERTIFICATE != '' }}
+            CERTIFICATE_PASSWORD=${{ secrets.APPLE_CERTIFICATE_PASSWORD != '' }}
+            ID=${{ secrets.APPLE_ID != '' }}
+            PASSWORD=${{ secrets.APPLE_PASSWORD != '' }}
+            TEAM_ID=${{ secrets.APPLE_TEAM_ID != '' }}
+        run: |
+          if [[ "$HAS" == *=true* && "$HAS" == *=false* ]]; then
+            echo "::error::Some Apple secrets are missing or empty: $HAS"; exit 1
+          fi
+
       - name: Find the source commit and its version
         id: source
         env:
